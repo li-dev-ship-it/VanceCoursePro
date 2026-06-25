@@ -29,6 +29,8 @@ class JwglxtAPI:
         self.exponent = None
         self.student_info = {}  # Stores njdm_id, zyh_id, xkkz_id etc.
         self.login_page_url = "" # Store the exact URL with timestamp
+        self.login_flags = {}
+        self.captcha_required = False
 
     def _get_login_page(self):
         """Fetch login page to get CSRF token and public key."""
@@ -45,7 +47,27 @@ class JwglxtAPI:
             self.csrf_token = csrf_match.group(1)
         else:
             raise ValueError("Failed to find CSRF token on login page.")
+
+        for field in ("mmsfjm", "mmsrddcshkzfs", "yzcskz", "dxsyrz"):
+            match = re.search(rf'id="{field}"[^>]*value=\s*"?([^"\s>]*)', resp.text)
+            self.login_flags[field] = match.group(1) if match else ""
+
+        self.captcha_required = 'name="yzm"' in resp.text or 'id="yzm"' in resp.text
         return resp.text
+
+    def prepare_login(self):
+        """Fetch the login page and keep its session/csrf for a later submit."""
+        return self._get_login_page()
+
+    def download_captcha(self, output_path: str) -> str:
+        """Download the captcha image using the current login session."""
+        import time
+        url = f"{self.BASE_URL}/kaptcha?time={int(time.time() * 1000)}"
+        resp = self.session.get(url)
+        resp.raise_for_status()
+        with open(output_path, "wb") as file:
+            file.write(resp.content)
+        return output_path
 
     def _get_public_key(self):
         """Fetch RSA public key for password encryption."""
@@ -112,15 +134,18 @@ class JwglxtAPI:
         encrypted_base64 = base64.b64encode(encrypted_bytes).decode('ascii')
         return encrypted_base64
 
-    def login(self, username: str, password: str) -> bool:
+    def login(self, username: str, password: str, captcha: str = None) -> bool:
         """
         Perform login.
         Returns True on success, raises exception on failure.
         """
-        self._get_login_page()
-        self._get_public_key()
-
-        encrypted_password = self._encrypt_password(password)
+        if not self.csrf_token:
+            self._get_login_page()
+        if self.login_flags.get("mmsfjm") == "0":
+            submit_password = password
+        else:
+            self._get_public_key()
+            submit_password = self._encrypt_password(password)
 
         import time
         timestamp = int(time.time() * 1000)  # milliseconds
@@ -130,8 +155,10 @@ class JwglxtAPI:
             "language": "zh_CN",
             "ydType": "",
             "yhm": username,
-            "mm": encrypted_password,
+            "mm": submit_password,
         }
+        if captcha:
+            data["yzm"] = captcha.strip()
         
         # Add headers that match the browser request
         headers = {
@@ -150,9 +177,9 @@ class JwglxtAPI:
         
         if 'login_slogin' in final_url or 'login' in final_url.split('/')[-1]:
             # Still on login page, check for error message
-            error_match = re.search(r'id="tips"\\s*[^>]*>([^<]+)<', resp.text)
+            error_match = re.search(r'id="tips"\s*[^>]*>(.*?)</p>', resp.text, re.S)
             if error_match:
-                error_msg = error_match.group(1).strip()
+                error_msg = re.sub(r"<[^>]+>", "", error_match.group(1)).strip()
             else:
                 error_msg = "用户名或密码不正确"
             raise ValueError(f"Login failed: {error_msg}")
@@ -365,8 +392,21 @@ class JwglxtAPI:
         classes = []
         try:
             result = resp.json()
-            # result is a list of dicts directly
+            if result in ("0", 0, "", None):
+                return []
+            if isinstance(result, dict):
+                for key in ("tmpList", "items", "rows", "data", "list"):
+                    if isinstance(result.get(key), list):
+                        result = result[key]
+                        break
+                else:
+                    return []
+            if not isinstance(result, list):
+                return []
+
             for item in result:
+                if not isinstance(item, dict):
+                    continue
                 # jxbrl = total capacity (教学班容量)
                 # yxzrs = remaining capacity (剩余人数)
                 total_capacity = item.get("jxbrl", "")

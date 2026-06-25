@@ -11,7 +11,11 @@ ENV/
 # Sensitive data - DO NOT COMMIT
 config.json
 tasks.json
+tasks.backup.*.json
 *.har
+captcha-login*.jpg
+captcha-test.jpg
+本地运行说明.md
 
 # IDE
 .idea/

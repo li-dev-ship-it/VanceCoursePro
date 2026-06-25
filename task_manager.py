@@ -107,6 +107,7 @@ class TaskManager:
         self._threads: Dict[str, threading.Thread] = {}
         self._stop_flags: Dict[str, bool] = {}
         self._api_sessions: Dict[str, JwglxtAPI] = {}  # Per-account API sessions
+        self._save_lock = threading.RLock()
         
         # Callbacks
         self.on_task_update: Optional[Callable[[GrabTask], None]] = None
@@ -128,9 +129,9 @@ class TaskManager:
             
             self.tasks = [GrabTask.from_dict(t) for t in data.get('tasks', [])]
             
-            # Reset running tasks to stopped on load
+            # Reset non-terminal retryable tasks to stopped on load.
             for task in self.tasks:
-                if task.status == TaskStatus.RUNNING:
+                if task.status in (TaskStatus.RUNNING, TaskStatus.FAILED, TaskStatus.CONFLICT):
                     task.status = TaskStatus.STOPPED
             
         except Exception as e:
@@ -139,12 +140,15 @@ class TaskManager:
     
     def save(self):
         """Save tasks to file."""
-        data = {
-            'tasks': [t.to_dict() for t in self.tasks]
-        }
-        
-        with open(self.tasks_path, 'w', encoding='utf-8') as f:
-            json.dump(data, f, ensure_ascii=False, indent=2)
+        with self._save_lock:
+            data = {
+                'tasks': [t.to_dict() for t in self.tasks]
+            }
+            tmp_path = f"{self.tasks_path}.tmp"
+            with open(tmp_path, 'w', encoding='utf-8') as f:
+                json.dump(data, f, ensure_ascii=False, indent=2)
+                f.write("\n")
+            os.replace(tmp_path, self.tasks_path)
     
     def create_task(self, account_id: str, course_info: CourseInfo, 
                     interval: float = 0.5) -> Optional[GrabTask]:
@@ -230,14 +234,9 @@ class TaskManager:
         # Check if already logged in (has student_info)
         if hasattr(api, 'student_info') and api.student_info:
             return True
-        
-        try:
-            api.login(account.username, account.password)
-            api.init_course_selection()
-            return True
-        except Exception as e:
-            self._emit_log(account_id, f"登录失败: {e}", "error")
-            return False
+
+        self._emit_log(account_id, "??? GUI ??????????????", "error")
+        return False
     
     def _emit_log(self, task_id: str, message: str, level: str = "info"):
         """Emit log message."""
@@ -285,9 +284,9 @@ class TaskManager:
         return True
     
     def start_all_tasks(self):
-        """Start all stopped tasks."""
+        """Start all retryable tasks."""
         for task in self.tasks:
-            if task.status == TaskStatus.STOPPED:
+            if task.status != TaskStatus.RUNNING and task.status != TaskStatus.SUCCESS:
                 self.start_task(task.id)
     
     def stop_all_tasks(self):
@@ -324,6 +323,51 @@ class TaskManager:
             task.last_attempt = datetime.now().isoformat()
             
             try:
+                if not task.course_info.jxb_ids:
+                    classes = api.get_class_list(task.course_info.kch_id, task.course_info.gnmkdm)
+                    if not classes:
+                        task.last_message = "未获取到教学班，等待选课开放"
+                        self._emit_log(
+                            task_id,
+                            f"[{account_name}] 尝试 {task.attempt_count}: {task.course_info.kch_id} 暂无教学班",
+                            "info"
+                        )
+                        self.save()
+                        self._emit_update(task)
+                        time.sleep(task.interval)
+                        continue
+
+                    selected_class = None
+                    for class_info in classes:
+                        if class_info.get("jxb_ids"):
+                            selected_class = class_info
+                            break
+
+                    if not selected_class:
+                        task.last_message = "教学班缺少 jxb_ids，等待下一次刷新"
+                        self._emit_log(
+                            task_id,
+                            f"[{account_name}] 尝试 {task.attempt_count}: {task.course_info.kch_id} 未找到可用 jxb_ids",
+                            "warning"
+                        )
+                        self.save()
+                        self._emit_update(task)
+                        time.sleep(task.interval)
+                        continue
+
+                    task.course_info.jxb_ids = selected_class.get("jxb_ids", "")
+                    task.course_info.jxb_mc = selected_class.get("jxb_mc", "") or "自动解析教学班"
+                    if not task.course_info.kcmc or task.course_info.kcmc == task.course_info.kch_id:
+                        task.course_info.kcmc = task.course_info.kch_id
+                    task.last_message = f"已解析教学班: {task.course_info.jxb_mc}"
+                    self.save()
+                    self._emit_update(task)
+                    self._emit_log(
+                        task_id,
+                        f"[{account_name}] 已解析教学班: {task.course_info.kch_id} -> {task.course_info.jxb_mc}",
+                        "success"
+                    )
+
                 result = api.select_course(
                     task.course_info.jxb_ids,
                     task.course_info.kch_id,

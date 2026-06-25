@@ -844,12 +844,39 @@ class CourseSelectionApp:
         self._log(f"🔄 正在登录: {self.current_account.name} ({username})...")
 
         account_id = self.current_account.id
+
+        def ask_captcha(captcha_path: str):
+            result = {"value": None}
+            done = threading.Event()
+
+            def prompt():
+                try:
+                    webbrowser.open(os.path.abspath(captcha_path))
+                    result["value"] = simpledialog.askstring(
+                        "验证码",
+                        "验证码图片已打开，请输入图片中的验证码：",
+                        parent=self.root
+                    )
+                finally:
+                    done.set()
+
+            self.root.after(0, prompt)
+            done.wait()
+            return result["value"]
         
         def do_login():
             try:
                 base_url = self.account_manager.get_base_url()
                 api = JwglxtAPI(base_url=base_url)  # Create new session with configured base URL
-                api.login(username, password)
+                api.prepare_login()
+                captcha = None
+                if api.captcha_required:
+                    captcha_path = os.path.join(os.path.dirname(__file__), "captcha-login.jpg")
+                    api.download_captcha(captcha_path)
+                    captcha = ask_captcha(captcha_path)
+                    if not captcha:
+                        raise ValueError("已取消验证码输入")
+                api.login(username, password, captcha=captcha)
                 api.init_course_selection()
                 # Store session in task manager (bound to account)
                 self.task_manager.set_api_session(account_id, api)
